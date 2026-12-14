@@ -1,6 +1,8 @@
 // Fetches shipments from all sources. Runs in the offscreen document (needs DOM + host-permission cookies).
-// Every shipment: { carrier: 'dhl'|'amazon'|'other', carrierName, id, sender, status, url, source }
-// source = the label of the fetch it came from ('Amazon', 'Mein DHL', 'DHL-Nummern'); errors use the same labels.
+// Every shipment: { carrier: 'dhl'|'hermes'|'amazon'|'other', carrierName, id, sender, status, url, source }
+// source = the label of the fetch it came from ('Amazon', 'Mein DHL', 'myHermes', 'Sendungsnummern'); errors use the same labels.
+
+const NO_DATA = 'Angekündigt, noch keine Sendungsdaten';
 
 function relDay(dateStr) {
   const d = new Date(dateStr.length === 10 ? dateStr + 'T12:00:00' : dateStr);
@@ -62,7 +64,7 @@ function dhlShipment(s) {
   const z = sd.zustellung || {};
   const stops = findStops(sd.liveTracking);
   // announced shipments may have no tracking data yet
-  let status = sd.sendungsverlauf?.status || 'Angekündigt, noch keine Sendungsdaten';
+  let status = sd.sendungsverlauf?.status || NO_DATA;
   if (stops != null) status = stops === 0 ? 'Als Nächstes dran' : `Noch ${stops} ${stops === 1 ? 'Stopp' : 'Stopps'} entfernt`;
   else if (/Zustellfahrzeug/i.test(status)) status = 'In Zustellung, kommt heute';
   else if (z.zustellzeitfensterVon) {
@@ -110,28 +112,148 @@ async function fetchDhlManual(numbers) {
   return { shipments, delivered };
 }
 
+// ---------- Hermes ----------
+
+const HERMES_MAX_LOOKUPS = 10; // tracking requests per refresh; further list entries keep the list's status
+// Both endpoints are what myhermes.de itself calls; undocumented, so parsing stays defensive.
+
+const hermesUrl = (id) => `${HERMES}/empfangen/sendungsverfolgung/sendungsinformation/#${encodeURIComponent(id)}`;
+const hhmm = (iso) => new Date(iso).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+
+// Public tracking by number, no login. Returns null if Hermes does not know the number.
+async function hermesTrack(id) {
+  const res = await fetch(`${HERMES_API}/${encodeURIComponent(id)}`, { credentials: 'omit' });
+  if (res.status === 400 || res.status === 404) return null;
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = await res.json();
+  const p = Array.isArray(json) ? json[0] : json;
+  // an empty answer means "unknown" too, so DHL still gets asked
+  return p?.parcelProgress?.length || p?.parcelAttributes ? p : null;
+}
+
+// The delivery window sits one level below the shipment object. Times are UTC, with or without "Z".
+const asUtc = (t) => t && (/(Z|[+-]\d\d:?\d\d)$/.test(t) ? t : `${t}Z`);
+function hermesWindow(p) {
+  for (const v of [p, ...Object.values(p)]) {
+    if (v && typeof v === 'object' && v.deliveryTimeFromUTC) return [asUtc(v.deliveryTimeFromUTC), asUtc(v.deliveryTimeToUTC)];
+  }
+  return [];
+}
+
+// Statuses that say more than a delivery window: on the van, at a PaketShop, failed, going back.
+const HERMES_KEEP_STATUS = /Zustellfahrzeug|in Zustellung|PaketShop|abhol|nicht zugestellt|zurück|Absender/i;
+const HERMES_KEEP_CODE = /^(DELIVERY_TOUR_STARTED|OUT_FOR_DELIVERY|NEXT_STOP|READY_FOR_COLLECTION|RETURN)/;
+
+function hermesShipment(id, p, sender) {
+  const latest = p.parcelProgress?.[0] || {};
+  const code = String(latest.parcelStatus || '').toUpperCase();
+  // a return to the sender is not "delivered": it stays visible with its own status
+  const delivered = !!p.parcelAttributes?.delivered || /^(DELIVERED|PICKED_UP_BY_RECIPIENT|COLLECTED)/.test(code);
+  let status = clean(latest.headlineText || latest.historyText) || NO_DATA;
+  const [from, to] = hermesWindow(p);
+  const windowAhead = from && new Date(to || from) >= new Date();
+  if (windowAhead && !HERMES_KEEP_CODE.test(code) && !HERMES_KEEP_STATUS.test(status)) {
+    status = `Lieferung voraussichtlich ${relDay(from)}${to ? `, ${hhmm(from)}–${hhmm(to)} Uhr` : ''}`;
+  }
+  return {
+    carrier: 'hermes', carrierName: 'Hermes', id,
+    sender: sender || clean(p.atg?.companyName) || 'Unbekannter Absender',
+    status: status.replace(/\.$/, ''),
+    url: hermesUrl(id),
+    delivered,
+  };
+}
+
+// "Empfangsübersicht" of the logged-in myhermes.de account. On 401 the web client renews the session once.
+async function fetchHermesAccount() {
+  const url = `${HERMES}/services/receivelist/shipments/`;
+  let res = await fetch(url, { credentials: 'include' });
+  if (res.status === 401 || res.status === 403) {
+    const renewed = await fetch(`${HERMES}/services/login/token`, { method: 'PUT', credentials: 'include' });
+    if (!renewed.ok) throw new Error('nicht eingeloggt');
+    res = await fetch(url, { credentials: 'include' });
+  }
+  if (res.status === 401 || res.status === 403) throw new Error('nicht eingeloggt');
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const json = await res.json();
+  const list = Array.isArray(json) ? json : json.shipments || json.items || json.content || json.data || [];
+  // the list keeps delivered parcels ("nicht zugestellt" is a failed attempt, so it stays);
+  // newest first, so the detail lookups below go to the current parcels;
+  // entries without lastModified count as newest (Hermes leaves it empty on active parcels)
+  const changed = (e) => String(e.lastModified || '9');
+  const open = list
+    .filter((e) => e?.shipmentId && !/(?<!nicht\s)zugestellt/i.test(e.trackingStatus || ''))
+    .sort((a, b) => changed(b).localeCompare(changed(a)));
+  const shipments = await Promise.all(open.map(async (e, i) => {
+    // "Meine Sendung"/"Versender" are Hermes placeholders
+    const label = [e.userDescription, e.sender].map(clean).find((x) => x && x !== 'Meine Sendung' && x !== 'Versender');
+    const p = i < HERMES_MAX_LOOKUPS ? await hermesTrack(e.shipmentId).catch(() => null) : null;
+    if (p) return hermesShipment(e.shipmentId, p, label);
+    return { carrier: 'hermes', carrierName: 'Hermes', id: e.shipmentId, sender: label || 'Unbekannter Absender',
+      status: clean(e.trackingStatus).replace(/\.$/, '') || 'Unterwegs', url: hermesUrl(e.shipmentId) };
+  }));
+  return shipments.filter((s) => !s.delivered).map(({ delivered, ...s }) => s);
+}
+
+// ---------- manual numbers ----------
+
+// DHL answers even for unknown numbers, Hermes answers 404. So ask Hermes first, DHL otherwise.
+// Each number succeeds or fails on its own; `failed` numbers keep their last known state.
+async function fetchManual(numbers) {
+  const shipments = [], delivered = [], failed = [], errors = [];
+  await Promise.all(numbers.map(async (n) => {
+    try {
+      let hermesError = null;
+      const h = await hermesTrack(n).catch((e) => { hermesError = e; return null; });
+      if (h) {
+        const { delivered: done, ...ship } = hermesShipment(n, h);
+        if (done) delivered.push(n);
+        else shipments.push(ship);
+        return;
+      }
+      const r = await fetchDhlManual([n]);
+      // Hermes down and DHL knows nothing real: it may be a Hermes number, so don't show it as DHL
+      if (hermesError && !r.delivered.length && r.shipments.every((s) => s.status === NO_DATA)) {
+        throw new Error(`Hermes-Abfrage fehlgeschlagen (${hermesError.message.replace('HTTP ', '')})`);
+      }
+      shipments.push(...r.shipments);
+      delivered.push(...r.delivered);
+    } catch (e) {
+      failed.push(n);
+      errors.push(`${n}: ${e.message}`);
+    }
+  }));
+  return { shipments, delivered, failed, errors };
+}
+
 // ---------- all ----------
 
 async function fetchAll(manualNumbers = []) {
   const errors = [];
   const settle = (label, p) => p.catch((e) => { errors.push(`${label}: ${e.message}`); return null; });
-  const [amazon, dhl, manual] = await Promise.all([
+  const [amazon, dhl, hermes, manual] = await Promise.all([
     settle('Amazon', fetchAmazon()),
     settle('Mein DHL', fetchDhlAccount()),
-    settle('DHL-Nummern', fetchDhlManual(manualNumbers)),
+    settle('myHermes', fetchHermesAccount()),
+    settle('Sendungsnummern', fetchManual(manualNumbers)),
   ]);
 
   const tag = (list, source) => (list || []).map((s) => ({ ...s, source }));
   const byId = new Map();
   // account entries last: they carry the sender name, anonymous manual lookups don't
-  for (const s of [...tag(manual?.shipments, 'DHL-Nummern'), ...tag(dhl, 'Mein DHL')]) byId.set(s.id, s);
+  for (const s of [...tag(manual?.shipments, 'Sendungsnummern'), ...tag(dhl, 'Mein DHL'), ...tag(hermes, 'myHermes')]) byId.set(s.id, s);
   for (const a of tag(amazon, 'Amazon')) {
     const d = byId.get(a.id);
-    // Amazon order shipped with DHL: keep DHL status, but the product title is the better "sender"
+    // Amazon order shipped with DHL/Hermes: keep the carrier's status, but the product title is the better "sender"
     if (d) byId.set(a.id, { ...d, sender: a.sender, status: /Stopp/.test(a.status) ? a.status : d.status });
     else byId.set(a.id, a);
   }
   // sources whose session expired: their last known shipments are kept (marked stale) by the background
   const loggedOut = errors.filter((e) => /nicht eingeloggt|HTTP 40[13]/.test(e)).map((e) => e.split(':')[0]);
-  return { shipments: [...byId.values()], errors, loggedOut, deliveredManual: manual?.delivered || [], updated: Date.now() };
+  // added after loggedOut: a failed number (even an HTTP 403) is not a logout of the whole source
+  errors.push(...(manual?.errors || []).map((e) => `Sendungsnummern: ${e}`));
+  return {
+    shipments: [...byId.values()], errors, loggedOut, failedIds: manual?.failed || [],
+    deliveredManual: manual?.delivered || [], updated: Date.now(),
+  };
 }

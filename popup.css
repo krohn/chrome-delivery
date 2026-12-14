@@ -17,6 +17,7 @@ li a:hover { background: var(--hover); }
 .logo { flex: 0 0 44px; height: 28px; border-radius: 5px; display: grid; place-items: center; font-weight: 800; font-size: 12px; }
 .logo svg { display: block; }
 .logo.dhl { background: #ffcc00; }
+.logo.hermes { background: #0091cd; }
 .logo.amazon { background: #232f3e; }
 .logo.other { background: var(--line); color: var(--fg); font-size: 9px; text-align: center; line-height: 1.1; padding: 2px; overflow: hidden; }
 .info { min-width: 0; flex: 1; }

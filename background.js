@@ -3,13 +3,25 @@ let inFlight = null;
 
 // Amazon sends X-Frame-Options: SAMEORIGIN. Strip it only for frames that belong to no tab,
 // i.e. the hidden iframe in our offscreen document. Normal browsing is unaffected.
+// Hermes answers 403 to a chrome-extension:// Origin, so our own requests look like myhermes.de's.
 chrome.declarativeNetRequest.updateSessionRules({
-  removeRuleIds: [1],
+  removeRuleIds: [1, 2],
   addRules: [{
     id: 1,
     priority: 1,
     action: { type: 'modifyHeaders', responseHeaders: [{ header: 'x-frame-options', operation: 'remove' }] },
     condition: { requestDomains: ['www.amazon.de'], resourceTypes: ['sub_frame'], tabIds: [-1] }, // -1 = TAB_ID_NONE
+  }, {
+    id: 2,
+    priority: 1,
+    action: {
+      type: 'modifyHeaders',
+      requestHeaders: [
+        { header: 'origin', operation: 'set', value: 'https://www.myhermes.de' },
+        { header: 'referer', operation: 'set', value: 'https://www.myhermes.de/' },
+      ],
+    },
+    condition: { requestDomains: ['api.my-deliveries.de', 'www.myhermes.de'], resourceTypes: ['xmlhttprequest'], tabIds: [-1] },
   }],
 });
 
@@ -49,10 +61,11 @@ async function refresh() {
 // match by id or url: an Amazon order's id switches to the tracking number once one is assigned
 const findShipment = (list, s) => list.find((x) => x.id === s.id || x.url === s.url);
 
-// Logged out of a source: show its last known shipments (flagged) instead of silently dropping them.
+// Logged out of a source, or a manual number failed: show the last known shipment (flagged) instead of dropping it.
 function keepStale(previous, current) {
   for (const s of previous.shipments) {
-    if (current.loggedOut.includes(s.source) && !findShipment(current.shipments, s)) {
+    const failed = current.loggedOut.includes(s.source) || current.failedIds?.includes(s.id);
+    if (failed && !findShipment(current.shipments, s)) {
       current.shipments.push({ ...s, stale: true });
     }
   }

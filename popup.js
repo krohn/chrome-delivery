@@ -2,12 +2,14 @@ const $ = (id) => document.getElementById(id);
 
 const LOGOS = {
   dhl: '<svg width="36" height="12" viewBox="0 0 36 12"><text x="18" y="10.5" text-anchor="middle" font-family="Arial Black,Arial,sans-serif" font-weight="900" font-style="italic" font-size="12" fill="#d40511">DHL</text></svg>',
+  hermes: '<svg width="40" height="12" viewBox="0 0 40 12"><text x="20" y="10" text-anchor="middle" font-family="Arial,sans-serif" font-weight="700" font-size="10" fill="#fff">Hermes</text></svg>',
   amazon: '<svg width="38" height="18" viewBox="0 0 38 18"><text x="19" y="10" text-anchor="middle" font-family="Arial,sans-serif" font-weight="700" font-size="10" fill="#fff">amazon</text><path d="M7 13 Q19 18 31 13" stroke="#ff9900" stroke-width="1.6" fill="none" stroke-linecap="round"/><path d="M28.5 11.6 L31.4 12.8 L30.3 15.6" stroke="#ff9900" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg>',
 };
 
 const LOGIN = {
   Amazon: 'https://www.amazon.de/gp/css/order-history',
   'Mein DHL': 'https://www.dhl.de/de/privatkunden/dhl-sendungsverfolgung.html',
+  myHermes: 'https://www.myhermes.de/meinkonto/empfangsuebersicht/',
 };
 
 function el(tag, cls, txt) {
@@ -41,7 +43,9 @@ async function render() {
       const warn = el('span', 'warn', '⚠ ');
       status.prepend(warn);
       a.classList.add('stale');
-      a.title = `Bei ${s.source} nicht eingeloggt – Stand kann veraltet sein`;
+      a.title = data.loggedOut?.includes(s.source)
+        ? `Bei ${s.source} nicht eingeloggt – Stand kann veraltet sein`
+        : 'Abfrage fehlgeschlagen – Stand kann veraltet sein';
     }
     info.append(sender, status, el('div', 'id', s.id));
     a.append(logo, info);
