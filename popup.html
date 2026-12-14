@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>Lieferungen</h1>
+    <button id="refresh" title="Aktualisieren" aria-label="Aktualisieren">↻</button>
+  </header>
+  <ul id="list"></ul>
+  <p id="empty" hidden>Keine offenen Lieferungen 🎉</p>
+  <div id="errors"></div>
+  <form id="add">
+    <input id="number" placeholder="DHL-Sendungsnummer hinzufügen" autocomplete="off" spellcheck="false">
+    <button type="submit">+</button>
+  </form>
+  <footer id="updated"></footer>
+  <script src="popup.js"></script>
+</body>
+</html>
